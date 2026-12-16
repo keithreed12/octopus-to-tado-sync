@@ -1,218 +1,364 @@
+"""
+Sync daily gas meter readings from Octopus Energy into Tado Energy IQ.
+
+Every run reconciles a window of days (default: the last 14) instead of only
+appending after the newest Tado reading. That means:
+
+  * days Octopus reports late (smart meter data often arrives days later) are
+    filled in automatically on a later run, and
+  * a gap left by an outage can be backfilled with --since YYYY-MM-DD.
+
+Tado convention used here: a reading dated D is the cumulative meter total at
+00:00 (UK time) on D, i.e. it includes consumption up to the end of D-1.
+"""
+
 import argparse
 import asyncio
+import json
+import os
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
 import requests
-from datetime import datetime, timedelta
-from requests.auth import HTTPBasicAuth
 from playwright.async_api import async_playwright
 from PyTado.interface import Tado
-import json
+from requests.auth import HTTPBasicAuth
+
+TOKEN_FILE_PATH = "/tmp/tado_refresh_token"
+TADO_CLIENT_ID = "1bb50063-6b0c-4d11-bd99-387f4a91cc46"
+DEFAULT_TADO_HOME_ID = "1898784"
+
+# Octopus is moving its API to a new address (announced Sept 2026); upstream
+# switched to this host on 2026-12-14. Override with OCTOPUS_API_BASE_URL.
+OCTOPUS_API_BASE_URL = os.getenv(
+    "OCTOPUS_API_BASE_URL", "https://api.oegb-kraken.energy/v1"
+)
+
+UK = ZoneInfo("Europe/London")
+HTTP_TIMEOUT = 30
 
 
-TOKEN_FILE_PATH="/tmp/tado_refresh_token"
+# ---------------------------------------------------------------------------
+# Date helpers
+# ---------------------------------------------------------------------------
 
-header = {
-    'Content-Type': 'application/json',
-    'Authorization': 'Bearer xx'}
 
-def get_meter_reading_total_consumption(api_key, mprn, gas_serial_number, tado_token):
-    header['Authorization'] = f'Bearer {tado_token}'
-    
-    resp=requests.get('https://energy-insights.tado.com/api/homes/1898784/meterReadings', headers=header)
-    readings = resp.json()
-    latest_meter_reading = 0
-    print (json.dumps(readings))
-    if 'readings' in readings and len(readings['readings']) > 0:
-        latest_date = readings['readings'][0]['date']
-        latest_meter_reading = readings['readings'][0]['reading']
-    else:
-        latest_date = '2024-12-31'
-        latest_meter_reading = 1900
-    yesterday = (datetime.now() - timedelta(1)).strftime('%Y-%m-%d')
-    print(f"Latest reading: {latest_date}, yesterday's date: {yesterday}")
-    total_consumption = 0
+def uk_midnight(d):
+    return datetime.combine(d, time(0), tzinfo=UK)
 
-    if latest_date >= yesterday:
-        print(f"Already sent reading for yesterday {yesterday}")
-    else:
-        period_from = datetime.fromisoformat(latest_date)
-        url = f"https://api.octopus.energy/v1/gas-meter-points/{mprn}/meters/{gas_serial_number}/consumption/?group_by=day&period_from={period_from.isoformat()}Z&order_by=period"
 
-        while url:
-            response = requests.get(url, auth=HTTPBasicAuth(api_key, ""))
+def half_hours_in_day(d):
+    """48 normally, 46 / 50 on the clock-change days."""
+    start = uk_midnight(d).astimezone(timezone.utc)
+    end = uk_midnight(d + timedelta(days=1)).astimezone(timezone.utc)
+    return int((end - start) / timedelta(minutes=30))
 
-            if response.status_code == 200:
-                meter_readings = response.json()
-                print(json.dumps(meter_readings))
-                total_consumption += sum(
-                    interval["consumption"] for interval in meter_readings["results"]
-                )
-                for interval in meter_readings["results"]:
-                    latest_meter_reading += interval["consumption"]
-                    reading = {
-                        'date': interval["interval_end"][0:10],
-                        'reading': round(latest_meter_reading)
-                    }
-                    if (interval['interval_start'][0:10] != interval['interval_end'][0:10]):
-                        resp=requests.post('https://energy-insights.tado.com/api/homes/1898784/meterReadings',
-                                        data=json.dumps(reading), headers=header)
-                    print(reading)
-                    print (resp.text)
-                    
-                url = meter_readings.get("next", "")
-            else:
-                print(
-                    f"Failed to retrieve data. Status code: {response.status_code}, Message: {response.text}"
-                )
+
+# ---------------------------------------------------------------------------
+# Octopus
+# ---------------------------------------------------------------------------
+
+
+def get_octopus_half_hourly(api_key, mprn, serial, from_date, to_date):
+    """Half-hourly gas consumption from 00:00 UK on from_date to 00:00 UK on to_date."""
+    url = f"{OCTOPUS_API_BASE_URL}/gas-meter-points/{mprn}/meters/{serial}/consumption/"
+    params = {
+        "period_from": uk_midnight(from_date).isoformat(),
+        "period_to": uk_midnight(to_date).isoformat(),
+        "page_size": 25000,
+        "order_by": "period",
+    }
+    results = []
+    while url:
+        resp = requests.get(
+            url, params=params, auth=HTTPBasicAuth(api_key, ""), timeout=HTTP_TIMEOUT
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Octopus consumption request failed ({resp.status_code}): {resp.text}"
+            )
+        payload = resp.json()
+        results.extend(payload.get("results", []))
+        url, params = payload.get("next"), None  # "next" already has the query
+    return results
+
+
+def daily_consumption(intervals):
+    """{uk_date: (total_consumption, number_of_half_hours)}"""
+    days = {}
+    for it in intervals:
+        d = datetime.fromisoformat(it["interval_start"]).astimezone(UK).date()
+        total, n = days.get(d, (0.0, 0))
+        days[d] = (total + it["consumption"], n + 1)
+    return days
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation (pure logic, no I/O; covered by tests)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SyncPlan:
+    anchor: tuple  # (date, reading)
+    add: list = field(default_factory=list)  # [(date, reading)]
+    replace: list = field(default_factory=list)  # [(date, new, old, id)]
+    mismatches: list = field(default_factory=list)  # [(date, expected, existing)]
+    clamped: list = field(default_factory=list)  # [(date, wanted, clamped_to)]
+    partial_days: list = field(default_factory=list)  # [(date, got, expected)]
+    waiting_from: date = None  # first day still waiting on Octopus data
+
+
+def find_anchor(tado_readings, window_start):
+    """Newest Tado reading on or before window_start (else the oldest one)."""
+    if not tado_readings:
+        raise RuntimeError(
+            "Tado has no meter readings to start from. Add one in the Tado app first."
+        )
+    dated = sorted(
+        (date.fromisoformat(r["date"]), r["reading"]) for r in tado_readings
+    )
+    before = [x for x in dated if x[0] <= window_start]
+    return before[-1] if before else dated[0]
+
+
+def plan_sync(
+    tado_readings,
+    daily,
+    anchor,
+    today,
+    settle_days=3,
+    fix_existing=False,
+    tolerance=1,
+):
+    """
+    Work out which Tado readings to add (and, with fix_existing, replace).
+
+    Default mode trusts readings already in Tado: gaps are filled forward from
+    the previous existing reading, and a disagreeing existing reading is
+    reported but kept. fix_existing recomputes everything from the anchor.
+
+    Days with incomplete Octopus data are waited on while they are recent
+    (settle_days); older incomplete days are used as-is and reported.
+    """
+    by_date = {date.fromisoformat(r["date"]): r for r in tado_readings}
+    plan = SyncPlan(anchor=anchor)
+    running = float(anchor[1])
+    last_existing_value = anchor[1]
+    gap_adds_start = 0  # index into plan.add of adds since the last kept reading
+
+    d = anchor[0] + timedelta(days=1)
+    while d <= today:
+        day = d - timedelta(days=1)
+        consumption, got = daily.get(day, (0.0, 0))
+        needed = half_hours_in_day(day)
+        if got < needed:
+            if day > today - timedelta(days=settle_days):
+                plan.waiting_from = day
                 break
+            plan.partial_days.append((day, got, needed))
 
-        print(f"Total consumption is {total_consumption}")
-    return total_consumption
+        running += consumption
+        expected = round(running)
+        existing = by_date.get(d)
 
-def delete_all_tado_meter_readings(api_key, mprn, gas_serial_number, tado_token):
-    header['Authorization'] = f'Bearer {tado_token}'
-    
-    resp=requests.get('https://energy-insights.tado.com/api/homes/1898784/meterReadings', headers=header)
-    readings = resp.json()
-    print (json.dumps(readings))
-    for reading in readings['readings']:
-        print (f"Deleting {reading}")
-        resp=requests.delete(f"https://energy-insights.tado.com/api/homes/1898784/meterReadings/{reading['id']}", headers=header)
-        print (resp.text)
+        if existing is None:
+            plan.add.append((d, expected))
+        elif abs(existing["reading"] - expected) <= tolerance:
+            last_existing_value = existing["reading"]
+            gap_adds_start = len(plan.add)
+        elif fix_existing:
+            plan.replace.append((d, expected, existing["reading"], existing["id"]))
+        else:
+            plan.mismatches.append((d, expected, existing["reading"]))
+            # Keep the reading in Tado; don't let gap fills before it overshoot it.
+            ceiling = existing["reading"]
+            for i in range(gap_adds_start, len(plan.add)):
+                ad, av = plan.add[i]
+                if av > ceiling:
+                    plan.clamped.append((ad, av, ceiling))
+                    plan.add[i] = (ad, ceiling)
+                elif av < last_existing_value:
+                    plan.add[i] = (ad, last_existing_value)
+            running = float(existing["reading"])
+            last_existing_value = existing["reading"]
+            gap_adds_start = len(plan.add)
+        d += timedelta(days=1)
+
+    return plan
+
+
+def print_plan(plan):
+    print(f"Anchor: {plan.anchor[0]} = {plan.anchor[1]}")
+    for d, v in plan.add:
+        print(f"  ADD      {d}  {v}")
+    for d, new, old, _ in plan.replace:
+        print(f"  REPLACE  {d}  {old} -> {new}  ({new - old:+d})")
+    for d, exp, ex in plan.mismatches:
+        print(f"  MISMATCH {d}  Tado has {ex}, Octopus implies {exp} ({exp - ex:+d}); kept")
+    for d, want, got in plan.clamped:
+        print(f"  CLAMPED  {d}  wanted {want}, capped at {got} to stay below next reading")
+    for d, got, need in plan.partial_days:
+        print(f"  PARTIAL  {d}  Octopus has {got}/{need} half-hours; used what exists")
+    if plan.waiting_from:
+        print(f"  Waiting for Octopus data from {plan.waiting_from} onwards")
+    if plan.mismatches:
+        print(
+            "Existing Tado readings disagree with Octopus. Re-run with "
+            "--fix-existing to rewrite them from the anchor."
+        )
+    print(
+        f"Summary: {len(plan.add)} to add, {len(plan.replace)} to replace, "
+        f"{len(plan.mismatches)} mismatches kept"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Tado
+# ---------------------------------------------------------------------------
+
+
+def tado_headers(token):
+    return {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
+
+
+def readings_url(home_id):
+    return f"https://energy-insights.tado.com/api/homes/{home_id}/meterReadings"
+
+
+def get_tado_readings(token, home_id):
+    resp = requests.get(readings_url(home_id), headers=tado_headers(token), timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    return resp.json().get("readings", [])
+
+
+def post_tado_reading(token, home_id, d, value):
+    body = {"date": d.isoformat(), "reading": int(value)}
+    resp = requests.post(
+        readings_url(home_id), data=json.dumps(body), headers=tado_headers(token), timeout=HTTP_TIMEOUT
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Tado rejected {body} ({resp.status_code}): {resp.text}")
+
+
+def delete_tado_reading(token, home_id, reading_id):
+    resp = requests.delete(
+        f"{readings_url(home_id)}/{reading_id}", headers=tado_headers(token), timeout=HTTP_TIMEOUT
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Tado delete {reading_id} failed ({resp.status_code}): {resp.text}")
+
+
+def apply_plan(plan, token, home_id):
+    # Delete first so re-posted values never sit next to stale neighbours.
+    for d, _, _, reading_id in sorted(plan.replace, reverse=True):
+        delete_tado_reading(token, home_id, reading_id)
+    writes = sorted(plan.add + [(d, new) for d, new, _, _ in plan.replace])
+    for d, value in writes:
+        post_tado_reading(token, home_id, d, value)
+    print(f"Wrote {len(writes)} readings to Tado")
 
 
 async def browser_login(url, username, password):
-
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True
-        )  # Set to True if you don't want a browser window
-        context = await browser.new_context()
-        page = await context.new_page()
-
+        browser = await p.chromium.launch(headless=True)
+        page = await (await browser.new_context()).new_page()
         await page.goto(url)
-
-        # Click the "Submit" button before login
         await page.wait_for_selector('text="Submit"', timeout=5000)
         await page.click('text="Submit"')
-
-        # Wait for the login form to appear
         await page.wait_for_selector('input[name="loginId"]')
-
-        # Replace with actual selectors for your site
         await page.fill('input[id="loginId"]', username)
         await page.fill('input[name="password"]', password)
-
         await page.click('button.c-btn--primary:has-text("Sign in")')
-
-        # Optionally take a screenshot
-        await page.screenshot(path="screenshot.png")
-
         await page.wait_for_selector(
             ".text-center.message-screen.b-bubble-screen__spaced", timeout=10000
         )
-
-        # Take a screenshot (optional)
-        await page.screenshot(path="after-message.png")
         await browser.close()
 
 
 def tado_login(username, password):
     tado = Tado(token_file_path=TOKEN_FILE_PATH)
-
     status = tado.device_activation_status()
-    print (status)
-
     if status == "PENDING":
-        url = tado.device_verification_url()
-
-        asyncio.run(browser_login(url, username, password))
-
+        asyncio.run(browser_login(tado.device_verification_url(), username, password))
         tado.device_activation()
-
         status = tado.device_activation_status()
-
-    if status == "COMPLETED":
-        print("Login successful")
-    else:
-        print(f"Login status is {status}")
-
+    if status != "COMPLETED":
+        raise RuntimeError(f"Tado login failed, status {status}")
+    print("Tado login successful")
     return tado
 
 
-def send_reading_to_tado(username, password, reading):
-    """
-    Sends the total consumption reading to Tado using its Energy IQ feature.
-    """
-
-    tado = tado_login(username=username, password=password)
-
-    result = tado.set_eiq_meter_readings(reading=int(reading))
-    print(result)
-
-
-def parse_args():
-    """
-    Parses command-line arguments for Tado and Octopus API credentials and meter details.
-    """
-    parser = argparse.ArgumentParser(
-        description="Tado and Octopus API Interaction Script"
+def get_tado_access_token(username, password):
+    """Log in and exchange the refresh token for an access token. Never logs tokens."""
+    tado = tado_login(username, password)
+    resp = requests.post(
+        "https://login.tado.com/oauth2/token",
+        params={
+            "client_id": TADO_CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_token": tado.get_refresh_token(),
+        },
+        data=b"{}",
+        headers={"Content-Type": "application/json", "Referer": "https://my.tado.com/"},
+        timeout=HTTP_TIMEOUT,
     )
+    resp.raise_for_status()
+    tokens = resp.json()
+    with open(TOKEN_FILE_PATH, "w", encoding="utf-8") as f:
+        json.dump({"refresh_token": tokens["refresh_token"]}, f)
+    return tokens["access_token"]
 
-    # Tado API arguments
-    parser.add_argument("--tado-email", required=False, help="Tado account email")
-    parser.add_argument("--tado-password", required=False, help="Tado account password")
 
-    # Octopus API arguments
-    parser.add_argument(
-        "--mprn",
-        required=False,
-        help="MPRN (Meter Point Reference Number) for the gas meter"
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Sync Octopus gas readings to Tado Energy IQ")
+    p.add_argument("--tado-email", required=True)
+    p.add_argument("--tado-password", required=True)
+    p.add_argument("--tado-home-id", default=os.getenv("TADO_HOME_ID", DEFAULT_TADO_HOME_ID))
+    p.add_argument("--mprn", required=True)
+    p.add_argument("--gas-serial-number", required=True)
+    p.add_argument("--octopus-api-key", required=True)
+    p.add_argument("--days", type=int, default=14, help="Days back to reconcile (default 14)")
+    p.add_argument("--since", type=date.fromisoformat, help="Reconcile from this date (YYYY-MM-DD); overrides --days")
+    p.add_argument("--settle-days", type=int, default=3, help="Wait this long for incomplete Octopus days (default 3)")
+    p.add_argument("--fix-existing", action="store_true", help="Rewrite existing Tado readings that disagree with Octopus")
+    p.add_argument("--dry-run", action="store_true", help="Show the plan without writing to Tado")
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    today = datetime.now(UK).date()
+    window_start = args.since or (today - timedelta(days=args.days))
+
+    token = get_tado_access_token(args.tado_email, args.tado_password)
+    readings = get_tado_readings(token, args.tado_home_id)
+    print(f"Tado has {len(readings)} readings")
+
+    anchor = find_anchor(readings, window_start)
+    intervals = get_octopus_half_hourly(
+        args.octopus_api_key, args.mprn, args.gas_serial_number, anchor[0], today
     )
-    parser.add_argument(
-        "--gas-serial-number", required=False, help="Gas meter serial number"
-    )
-    parser.add_argument("--octopus-api-key", required=False, help="Octopus API key")
+    daily = daily_consumption(intervals)
+    print(f"Octopus returned {len(intervals)} half-hours over {len(daily)} days")
 
-    return parser.parse_args()
+    plan = plan_sync(
+        readings, daily, anchor, today,
+        settle_days=args.settle_days, fix_existing=args.fix_existing,
+    )
+    print_plan(plan)
+
+    if args.dry_run:
+        print("Dry run: nothing written")
+    elif plan.add or plan.replace:
+        apply_plan(plan, token, args.tado_home_id)
 
 
 if __name__ == "__main__":
-    args = parse_args()
-
-    tado = tado_login(username=args.tado_email, password=args.tado_password)
-    
-    token = tado.get_refresh_token()
-    print (f"Token: {token}")
-#    
-    url = "https://login.tado.com/oauth2/token"
-    data = {
-        "client_id": "1bb50063-6b0c-4d11-bd99-387f4a91cc46",
-        "grant_type": "refresh_token",
-        "refresh_token": token
-    }
-
-    # pylint: disable=R0204
-    
-    resp = requests.post(url, params=data, data=json.dumps({}).encode("utf8"),
-                         headers={'Content-Type': 'application/json',
-                                            'Referer' : 'https://my.tado.com/'})
-
-    with open(TOKEN_FILE_PATH, "w", encoding="utf-8") as f:
-        json.dump(
-            {"refresh_token": resp.json()['refresh_token']},
-            f,
-        )
-
-    print (resp.json())
-
-    resp.json()['access_token']
-
-#    delete_all_tado_meter_readings(args.octopus_api_key, args.mprn, args.gas_serial_number, resp.json()['access_token'])
-
-    # Get total consumption from Octopus Energy API
-    consumption = get_meter_reading_total_consumption(
-        args.octopus_api_key, args.mprn, args.gas_serial_number, resp.json()['access_token']
-    )
-
-    # Send the total consumption to Tado
-#    send_reading_to_tado(TADO_USERNAME, TADO_PASSWORD, consumption)
+    main()

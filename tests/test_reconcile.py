@@ -1,0 +1,98 @@
+from datetime import date, datetime, timedelta, timezone
+
+from sync_octopus_tado import (
+    UK,
+    daily_consumption,
+    find_anchor,
+    half_hours_in_day,
+    plan_sync,
+    uk_midnight,
+)
+
+
+def full_day(d, per_half_hour=0.5):
+    """Octopus-style half-hourly intervals covering one UK day."""
+    out = []
+    t = uk_midnight(d).astimezone(timezone.utc)
+    for _ in range(half_hours_in_day(d)):
+        out.append({
+            "interval_start": t.isoformat(),
+            "interval_end": (t + timedelta(minutes=30)).isoformat(),
+            "consumption": per_half_hour,
+        })
+        t += timedelta(minutes=30)
+    return out
+
+
+def days(start, n, per_half_hour=0.5):
+    out = []
+    for i in range(n):
+        out += full_day(start + timedelta(days=i), per_half_hour)
+    return daily_consumption(out)
+
+
+def r(d, v, i=None):
+    return {"id": i or f"id-{d}", "date": d.isoformat(), "reading": v}
+
+
+D = date(2026, 11, 1)
+
+
+def test_clock_change_days():
+    assert half_hours_in_day(date(2026, 3, 29)) == 46
+    assert half_hours_in_day(date(2026, 10, 25)) == 50
+    assert half_hours_in_day(date(2026, 11, 1)) == 48
+
+
+def test_bst_intervals_bucket_to_uk_date():
+    # 23:30 UTC on 1 July is 00:30 BST on 2 July
+    iv = [{"interval_start": "2026-07-01T23:30:00Z", "consumption": 1.0}]
+    assert list(daily_consumption(iv)) == [date(2026, 7, 2)]
+
+
+def test_fills_gap_between_existing_readings():
+    # 24 kWh/day. Tado has day 0 and day 5 (correct), days 1-4 missing.
+    tado = [r(D, 1000), r(D + timedelta(5), 1120)]
+    plan = plan_sync(tado, days(D, 10), find_anchor(tado, D), D + timedelta(5))
+    assert plan.add == [(D + timedelta(i), 1000 + 24 * i) for i in range(1, 5)]
+    assert not plan.mismatches and not plan.replace
+
+
+def test_waits_for_recent_incomplete_day():
+    tado = [r(D, 1000)]
+    daily = days(D, 3)
+    daily[D + timedelta(2)] = (5.0, 20)  # day 2 only partly reported
+    plan = plan_sync(tado, daily, find_anchor(tado, D), D + timedelta(3), settle_days=3)
+    assert [d for d, _ in plan.add] == [D + timedelta(1), D + timedelta(2)]
+    assert plan.waiting_from == D + timedelta(2)
+
+
+def test_old_incomplete_day_used_and_reported():
+    tado = [r(D, 1000)]
+    daily = days(D, 10)
+    del daily[D + timedelta(1)]  # never arrived
+    plan = plan_sync(tado, daily, find_anchor(tado, D), D + timedelta(10))
+    assert plan.partial_days[0][0] == D + timedelta(1)
+    assert len(plan.add) == 10
+
+
+def test_undercounted_existing_reading_kept_and_gap_clamped():
+    # Real consumption 24/day but Tado's day-5 reading only went up by 6
+    tado = [r(D, 1000), r(D + timedelta(5), 1006)]
+    plan = plan_sync(tado, days(D, 10), find_anchor(tado, D), D + timedelta(7))
+    assert plan.mismatches == [(D + timedelta(5), 1120, 1006)]
+    assert all(v <= 1006 for _, v in plan.add[:4])  # stays monotonic
+    assert plan.add[4:] == [(D + timedelta(6), 1030), (D + timedelta(7), 1054)]
+
+
+def test_fix_existing_rewrites_from_anchor():
+    tado = [r(D, 1000), r(D + timedelta(5), 1006, "x5")]
+    plan = plan_sync(tado, days(D, 10), find_anchor(tado, D), D + timedelta(6), fix_existing=True)
+    assert plan.replace == [(D + timedelta(5), 1120, 1006, "x5")]
+    assert (D + timedelta(6), 1144) in plan.add
+
+
+def test_nothing_to_do_when_in_sync():
+    tado = [r(D + timedelta(i), 1000 + 24 * i) for i in range(6)]
+    plan = plan_sync(tado, days(D, 6), find_anchor(tado, D), D + timedelta(5))
+    assert not (plan.add or plan.replace or plan.mismatches)
