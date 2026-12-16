@@ -96,3 +96,18 @@ def test_nothing_to_do_when_in_sync():
     tado = [r(D + timedelta(i), 1000 + 24 * i) for i in range(6)]
     plan = plan_sync(tado, days(D, 6), find_anchor(tado, D), D + timedelta(5))
     assert not (plan.add or plan.replace or plan.mismatches)
+
+
+def test_rebuild_from_real_meter_reading():
+    from sync_octopus_tado import project_back
+
+    # 24/day; meter says 2000 at 00:00 on day 5. Tado has a wrong day-2 value.
+    daily = days(D, 10)
+    tado = [r(D + timedelta(2), 1500, "x2")]
+    start = project_back(D + timedelta(5), 2000, daily, D)
+    assert start == 2000 - 5 * 24
+    plan = plan_sync(tado, daily, (D, start), D + timedelta(6),
+                     fix_existing=True, include_anchor_date=True)
+    assert (D, 1880) in plan.add
+    assert plan.replace == [(D + timedelta(2), 1928, 1500, "x2")]
+    assert (D + timedelta(5), 2000) in plan.add

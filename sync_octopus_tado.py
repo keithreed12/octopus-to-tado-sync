@@ -131,6 +131,7 @@ def plan_sync(
     settle_days=3,
     fix_existing=False,
     tolerance=1,
+    include_anchor_date=False,
 ):
     """
     Work out which Tado readings to add (and, with fix_existing, replace).
@@ -138,6 +139,8 @@ def plan_sync(
     Default mode trusts readings already in Tado: gaps are filled forward from
     the previous existing reading, and a disagreeing existing reading is
     reported but kept. fix_existing recomputes everything from the anchor.
+    include_anchor_date also writes the anchor's own date (used when the
+    anchor is projected from a real meter reading rather than taken from Tado).
 
     Days with incomplete Octopus data are waited on while they are recent
     (settle_days); older incomplete days are used as-is and reported.
@@ -148,11 +151,13 @@ def plan_sync(
     last_existing_value = anchor[1]
     gap_adds_start = 0  # index into plan.add of adds since the last kept reading
 
-    d = anchor[0] + timedelta(days=1)
+    d = anchor[0] if include_anchor_date else anchor[0] + timedelta(days=1)
     while d <= today:
         day = d - timedelta(days=1)
         consumption, got = daily.get(day, (0.0, 0))
         needed = half_hours_in_day(day)
+        if d == anchor[0]:
+            consumption, got = 0.0, needed  # the anchor value itself
         if got < needed:
             if day > today - timedelta(days=settle_days):
                 plan.waiting_from = day
@@ -189,8 +194,17 @@ def plan_sync(
     return plan
 
 
+def project_back(meter_date, meter_reading, daily, start):
+    """Meter total at 00:00 on start, working back from a known meter reading."""
+    used = sum(
+        daily.get(start + timedelta(days=i), (0.0, 0))[0]
+        for i in range((meter_date - start).days)
+    )
+    return meter_reading - used
+
+
 def print_plan(plan):
-    print(f"Anchor: {plan.anchor[0]} = {plan.anchor[1]}")
+    print(f"Anchor: {plan.anchor[0]} = {round(plan.anchor[1])}")
     for d, v in plan.add:
         print(f"  ADD      {d}  {v}")
     for d, new, old, _ in plan.replace:
@@ -328,8 +342,13 @@ def parse_args(argv=None):
     p.add_argument("--since", type=date.fromisoformat, help="Reconcile from this date (YYYY-MM-DD); overrides --days")
     p.add_argument("--settle-days", type=int, default=3, help="Wait this long for incomplete Octopus days (default 3)")
     p.add_argument("--fix-existing", action="store_true", help="Rewrite existing Tado readings that disagree with Octopus")
+    p.add_argument("--meter-reading", type=float, help="A real meter reading to rebuild history from (implies --fix-existing)")
+    p.add_argument("--meter-date", type=date.fromisoformat, help="Date of --meter-reading (meter total at 00:00 that day)")
     p.add_argument("--dry-run", action="store_true", help="Show the plan without writing to Tado")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if (args.meter_reading is None) != (args.meter_date is None):
+        p.error("--meter-reading and --meter-date go together")
+    return args
 
 
 def main(argv=None):
@@ -341,16 +360,30 @@ def main(argv=None):
     readings = get_tado_readings(token, args.tado_home_id)
     print(f"Tado has {len(readings)} readings")
 
-    anchor = find_anchor(readings, window_start)
+    from_meter = args.meter_reading is not None
+    if from_meter:
+        window_start = min(window_start, args.meter_date)
+        anchor_date = window_start
+    else:
+        anchor = find_anchor(readings, window_start)
+        anchor_date = anchor[0]
+
     intervals = get_octopus_half_hourly(
-        args.octopus_api_key, args.mprn, args.gas_serial_number, anchor[0], today
+        args.octopus_api_key, args.mprn, args.gas_serial_number, anchor_date, today
     )
     daily = daily_consumption(intervals)
     print(f"Octopus returned {len(intervals)} half-hours over {len(daily)} days")
 
+    if from_meter:
+        start_value = project_back(args.meter_date, args.meter_reading, daily, window_start)
+        anchor = (window_start, start_value)
+        print(f"Meter reading {args.meter_reading} on {args.meter_date} -> {round(start_value)} on {window_start}")
+
     plan = plan_sync(
         readings, daily, anchor, today,
-        settle_days=args.settle_days, fix_existing=args.fix_existing,
+        settle_days=args.settle_days,
+        fix_existing=args.fix_existing or from_meter,
+        include_anchor_date=from_meter,
     )
     print_plan(plan)
 
