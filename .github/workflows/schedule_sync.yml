@@ -7,6 +7,14 @@ on:
         description: 'Backfill from this date (YYYY-MM-DD). Blank = last 14 days'
         required: false
         default: ''
+      meter_reading:
+        description: 'Real meter reading to rebuild from (optional, needs meter_date)'
+        required: false
+        default: ''
+      meter_date:
+        description: 'Date of that meter reading (YYYY-MM-DD)'
+        required: false
+        default: ''
       fix_existing:
         description: 'Rewrite existing Tado readings that disagree with Octopus'
         type: boolean
@@ -44,11 +52,14 @@ jobs:
         env:
           SINCE: ${{ inputs.since }}
           FIX_EXISTING: ${{ inputs.fix_existing }}
+          METER_READING: ${{ inputs.meter_reading }}
+          METER_DATE: ${{ inputs.meter_date }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           extra=()
           [ -n "$SINCE" ] && extra+=(--since "$SINCE")
           [ "$FIX_EXISTING" = "true" ] && extra+=(--fix-existing)
+          [ -n "$METER_READING" ] && extra+=(--meter-reading "$METER_READING" --meter-date "$METER_DATE")
           [ "$DRY_RUN" = "true" ] && extra+=(--dry-run)
           python sync_octopus_tado.py \
             --tado-email "${{ secrets.TADO_EMAIL }}" \
