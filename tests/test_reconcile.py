@@ -76,13 +76,33 @@ def test_old_incomplete_day_used_and_reported():
     assert len(plan.add) == 10
 
 
-def test_undercounted_existing_reading_kept_and_gap_clamped():
-    # Real consumption 24/day but Tado's day-5 reading only went up by 6
-    tado = [r(D, 1000), r(D + timedelta(5), 1006)]
+def test_late_data_corrects_existing_readings_upwards():
+    # Day-5 reading was written before all of Octopus' data arrived (only +6)
+    tado = [r(D, 1000), r(D + timedelta(5), 1006, "x5"), r(D + timedelta(6), 1030, "x6")]
     plan = plan_sync(tado, days(D, 10), find_anchor(tado, D), D + timedelta(7))
-    assert plan.mismatches == [(D + timedelta(5), 1120, 1006)]
-    assert all(v <= 1006 for _, v in plan.add[:4])  # stays monotonic
-    assert plan.add[4:] == [(D + timedelta(6), 1030), (D + timedelta(7), 1054)]
+    assert plan.replace == [
+        (D + timedelta(5), 1120, 1006, "x5"),
+        (D + timedelta(6), 1144, 1030, "x6"),
+    ]
+    assert (D + timedelta(7), 1168) in plan.add
+    assert not plan.mismatches
+
+
+def test_lower_octopus_figures_are_not_applied():
+    # A bad API response implies less consumption than Tado already has
+    tado = [r(D, 1000), r(D + timedelta(3), 1072), r(D + timedelta(4), 1096)]
+    plan = plan_sync(tado, days(D, 6, per_half_hour=0.25), find_anchor(tado, D), D + timedelta(5))
+    assert not plan.replace
+    assert plan.mismatches and plan.mismatches[0][0] == D + timedelta(3)
+    assert all(v >= 1000 for _, v in plan.add)  # gap fills never go backwards
+    assert plan.add[-1] == (D + timedelta(5), 1108)
+
+
+def test_after_an_upward_fix_small_differences_are_rewritten_too():
+    # Raising day 2 by 2 means day 3, only 1 lower than expected, must follow
+    tado = [r(D, 1000), r(D + timedelta(2), 1046, "x2"), r(D + timedelta(3), 1071, "x3")]
+    plan = plan_sync(tado, days(D, 4), find_anchor(tado, D), D + timedelta(3))
+    assert [x[0] for x in plan.replace] == [D + timedelta(2), D + timedelta(3)]
 
 
 def test_fix_existing_rewrites_from_anchor():

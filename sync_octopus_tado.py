@@ -181,9 +181,10 @@ def plan_sync(
     """
     Work out which Tado readings to add (and, with fix_existing, replace).
 
-    Default mode trusts readings already in Tado: gaps are filled forward from
-    the previous existing reading, and a disagreeing existing reading is
-    reported but kept. fix_existing recomputes everything from the anchor.
+    Default mode fills gaps and corrects existing readings upwards only: late
+    Octopus data can only add consumption, whereas a lower figure is more
+    likely a bad API response, so that is reported and the reading kept.
+    fix_existing rewrites in both directions.
     include_anchor_date also writes the anchor's own date (used when the
     anchor is projected from a real meter reading rather than taken from Tado).
 
@@ -199,6 +200,7 @@ def plan_sync(
     running = float(anchor[1])
     last_existing_value = anchor[1]
     gap_adds_start = 0  # index into plan.add of adds since the last kept reading
+    rewriting = False  # once a reading is replaced, every later difference is too
 
     d = anchor[0] if include_anchor_date else anchor[0] + timedelta(days=1)
     while d <= today:
@@ -219,11 +221,12 @@ def plan_sync(
 
         if existing is None:
             plan.add.append((d, expected))
-        elif abs(existing["reading"] - expected) <= tolerance:
+        elif abs(existing["reading"] - expected) <= (0 if rewriting else tolerance):
             last_existing_value = existing["reading"]
             gap_adds_start = len(plan.add)
-        elif fix_existing:
+        elif fix_existing or expected > existing["reading"]:
             plan.replace.append((d, expected, existing["reading"], existing["id"]))
+            rewriting = True
         else:
             plan.mismatches.append((d, expected, existing["reading"]))
             # Keep the reading in Tado; don't let gap fills before it overshoot it.
@@ -238,6 +241,7 @@ def plan_sync(
             running = float(existing["reading"])
             last_existing_value = existing["reading"]
             gap_adds_start = len(plan.add)
+            rewriting = False
         d += timedelta(days=1)
 
     return plan
@@ -259,7 +263,7 @@ def print_plan(plan):
     for d, new, old, _ in plan.replace:
         print(f"  REPLACE  {d}  {old} -> {new}  ({new - old:+d})")
     for d, exp, ex in plan.mismatches:
-        print(f"  MISMATCH {d}  Tado has {ex}, Octopus implies {exp} ({exp - ex:+d}); kept")
+        print(f"  MISMATCH {d}  Tado has {ex}, Octopus implies lower {exp} ({exp - ex:+d}); kept")
     for d, want, got in plan.clamped:
         print(f"  CLAMPED  {d}  wanted {want}, capped at {got} to stay below next reading")
     for d, got, need in plan.partial_days:
@@ -268,8 +272,8 @@ def print_plan(plan):
         print(f"  Waiting for Octopus data from {plan.waiting_from} onwards")
     if plan.mismatches:
         print(
-            "Existing Tado readings disagree with Octopus. Re-run with "
-            "--fix-existing to rewrite them from the anchor."
+            "Octopus now implies lower readings than Tado has. That is usually a "
+            "bad API response; if it persists, re-run with --fix-existing."
         )
     print(
         f"Summary: {len(plan.add)} to add, {len(plan.replace)} to replace, "
