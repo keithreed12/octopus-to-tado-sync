@@ -111,3 +111,17 @@ def test_rebuild_from_real_meter_reading():
     assert (D, 1880) in plan.add
     assert plan.replace == [(D + timedelta(2), 1928, 1500, "x2")]
     assert (D + timedelta(5), 2000) in plan.add
+
+
+def test_fix_existing_never_keeps_a_reading_above_a_rewritten_neighbour():
+    # Day 1 is 1 above the rebuild (within the default tolerance), day 2 is 3 above.
+    # Keeping day 1 = 1025 while writing day 2 = 1048 is fine, but the real
+    # failure was the reverse; with fix_existing every difference is rewritten.
+    tado = [r(D, 1000), r(D + timedelta(1), 1025, "a"), r(D + timedelta(2), 1051, "b")]
+    plan = plan_sync(tado, days(D, 3), (D, 1000), D + timedelta(2), fix_existing=True)
+    assert [x[0] for x in plan.replace] == [D + timedelta(1), D + timedelta(2)]
+
+
+def test_duplicate_intervals_counted_once():
+    iv = full_day(D)
+    assert daily_consumption(iv + iv[:5])[D] == (24.0, 48)

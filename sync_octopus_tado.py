@@ -87,7 +87,11 @@ def get_octopus_half_hourly(api_key, mprn, serial, from_date, to_date):
 def daily_consumption(intervals):
     """{uk_date: (total_consumption, number_of_half_hours)}"""
     days = {}
+    seen = set()
     for it in intervals:
+        if it["interval_start"] in seen:  # guard against pagination overlap
+            continue
+        seen.add(it["interval_start"])
         d = datetime.fromisoformat(it["interval_start"]).astimezone(UK).date()
         total, n = days.get(d, (0.0, 0))
         days[d] = (total + it["consumption"], n + 1)
@@ -147,6 +151,10 @@ def plan_sync(
     """
     by_date = {date.fromisoformat(r["date"]): r for r in tado_readings}
     plan = SyncPlan(anchor=anchor)
+    if fix_existing:
+        # Rewrite anything that differs at all: keeping a reading that is 1-2
+        # above its rewritten neighbour makes Tado reject the neighbour (422).
+        tolerance = 0
     running = float(anchor[1])
     last_existing_value = anchor[1]
     gap_adds_start = 0  # index into plan.add of adds since the last kept reading
