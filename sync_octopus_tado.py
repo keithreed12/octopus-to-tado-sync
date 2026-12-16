@@ -84,6 +84,47 @@ def get_octopus_half_hourly(api_key, mprn, serial, from_date, to_date):
     return results
 
 
+def describe_intervals(intervals, label):
+    """Log counts and monthly totals so odd API responses are visible."""
+    starts = [it["interval_start"] for it in intervals]
+    unique = set(starts)
+    dupes = len(starts) - len(unique)
+    by_start = {}
+    conflicting = 0
+    for it in intervals:
+        prev = by_start.setdefault(it["interval_start"], it["consumption"])
+        if prev != it["consumption"]:
+            conflicting += 1
+    print(f"{label}: {len(starts)} half-hours, {len(unique)} unique, "
+          f"{dupes} duplicates ({conflicting} with different values)")
+    months = {}
+    for start, value in by_start.items():
+        m = datetime.fromisoformat(start).astimezone(UK).strftime("%Y-%m")
+        months[m] = months.get(m, 0.0) + value
+    print("  monthly totals: " + ", ".join(f"{m} {v:.1f}" for m, v in sorted(months.items())))
+
+
+def read_octopus_csv(path, kwh_per_m3):
+    """Half-hourly data from the Octopus website download, converted to m3."""
+    import csv
+    intervals = []
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.reader(f)
+        header = [h.strip().lower() for h in next(reader)]
+        use_col = next(i for i, h in enumerate(header) if h.startswith("consumption"))
+        start_col = header.index("start")
+        in_kwh = "kwh" in header[use_col]
+        for row in reader:
+            if not row:
+                continue
+            value = float(row[use_col])
+            intervals.append({
+                "interval_start": row[start_col].strip(),
+                "consumption": value / kwh_per_m3 if in_kwh else value,
+            })
+    return intervals
+
+
 def daily_consumption(intervals):
     """{uk_date: (total_consumption, number_of_half_hours)}"""
     days = {}
@@ -345,13 +386,15 @@ def parse_args(argv=None):
     p.add_argument("--tado-home-id", default=os.getenv("TADO_HOME_ID", DEFAULT_TADO_HOME_ID))
     p.add_argument("--mprn", required=True)
     p.add_argument("--gas-serial-number", required=True)
-    p.add_argument("--octopus-api-key", required=True)
+    p.add_argument("--octopus-api-key", required=False, default=os.getenv("OCTOPUS_API_KEY"))
     p.add_argument("--days", type=int, default=14, help="Days back to reconcile (default 14)")
     p.add_argument("--since", type=date.fromisoformat, help="Reconcile from this date (YYYY-MM-DD); overrides --days")
     p.add_argument("--settle-days", type=int, default=3, help="Wait this long for incomplete Octopus days (default 3)")
     p.add_argument("--fix-existing", action="store_true", help="Rewrite existing Tado readings that disagree with Octopus")
     p.add_argument("--meter-reading", type=float, help="A real meter reading to rebuild history from (implies --fix-existing)")
     p.add_argument("--meter-date", type=date.fromisoformat, help="Date of --meter-reading (meter total at 00:00 that day)")
+    p.add_argument("--octopus-csv", help="Use an Octopus website download instead of the API")
+    p.add_argument("--kwh-per-m3", type=float, default=11.125, help="kWh per m3 for converting a kWh download (default 11.125)")
     p.add_argument("--dry-run", action="store_true", help="Show the plan without writing to Tado")
     args = p.parse_args(argv)
     if (args.meter_reading is None) != (args.meter_date is None):
@@ -376,9 +419,14 @@ def main(argv=None):
         anchor = find_anchor(readings, window_start)
         anchor_date = anchor[0]
 
-    intervals = get_octopus_half_hourly(
-        args.octopus_api_key, args.mprn, args.gas_serial_number, anchor_date, today
-    )
+    if args.octopus_csv:
+        intervals = read_octopus_csv(args.octopus_csv, args.kwh_per_m3)
+        describe_intervals(intervals, f"Octopus download ({args.kwh_per_m3} kWh/m3)")
+    else:
+        intervals = get_octopus_half_hourly(
+            args.octopus_api_key, args.mprn, args.gas_serial_number, anchor_date, today
+        )
+        describe_intervals(intervals, "Octopus API")
     daily = daily_consumption(intervals)
     print(f"Octopus returned {len(intervals)} half-hours over {len(daily)} days")
 

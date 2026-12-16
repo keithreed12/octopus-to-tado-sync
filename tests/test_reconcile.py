@@ -125,3 +125,16 @@ def test_fix_existing_never_keeps_a_reading_above_a_rewritten_neighbour():
 def test_duplicate_intervals_counted_once():
     iv = full_day(D)
     assert daily_consumption(iv + iv[:5])[D] == (24.0, 48)
+
+
+def test_read_octopus_csv_converts_kwh(tmp_path):
+    from sync_octopus_tado import read_octopus_csv
+
+    f = tmp_path / "d.csv"
+    f.write_text(
+        "Consumption (kwh), Estimated Cost Inc. Tax (p) if applicable, "
+        "Standing Charge Inc. Tax (p) if applicable, Start, End\n"
+        "11.125, 0, 0.6, 2026-12-01T00:00:00+00:00, 2026-12-01T00:30:00+00:00\n"
+    )
+    iv = read_octopus_csv(str(f), 11.125)
+    assert iv == [{"interval_start": "2026-12-01T00:00:00+00:00", "consumption": 1.0}]
