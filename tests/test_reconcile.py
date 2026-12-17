@@ -198,3 +198,24 @@ def test_fix_mode_removes_lower_readings_beyond_the_data():
     plan = plan_sync(tado, days(D, 2, per_half_hour=10), (D, 20000), D + timedelta(5),
                      fix_existing=True, include_anchor_date=True)
     assert plan.delete == [(D + timedelta(5), 1100, "late")]
+
+
+def test_future_tariff_not_written_and_current_left_open():
+    from sync_octopus_tado import plan_tariffs
+    octo = [(date(2026, 10, 1), date(2026, 12, 31), 8.146), (date(2027, 1, 1), None, 11.137)]
+    tado = [{"id": "a", "start": date(2026, 10, 1), "end": date(2026, 12, 31), "pence": 8.146, "unit": "kWh"}]
+    deletes, posts = plan_tariffs(octo, tado, date(2026, 10, 1), today=date(2026, 12, 17))
+    assert deletes == ["a"]
+    assert posts == [(date(2026, 10, 1), None, 8.146, "kWh")]
+    # Once it's in place, nothing more to do
+    tado = [{"id": "b", "start": date(2026, 10, 1), "end": None, "pence": 8.146, "unit": "kWh"}]
+    assert plan_tariffs(octo, tado, date(2026, 10, 1), today=date(2026, 12, 17)) == ([], [])
+
+
+def test_new_price_takes_over_on_its_start_date():
+    from sync_octopus_tado import plan_tariffs
+    octo = [(date(2026, 10, 1), date(2026, 12, 31), 8.146), (date(2027, 1, 1), None, 11.137)]
+    tado = [{"id": "b", "start": date(2026, 10, 1), "end": None, "pence": 8.146, "unit": "kWh"}]
+    deletes, posts = plan_tariffs(octo, tado, date(2027, 1, 1), today=date(2027, 1, 1))
+    assert deletes == ["b"]
+    assert posts == [(date(2026, 10, 1), date(2026, 12, 31), 8.146, "kWh"), (date(2027, 1, 1), None, 11.137, "kWh")]
