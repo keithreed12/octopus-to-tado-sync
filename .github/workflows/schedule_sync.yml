@@ -24,8 +24,10 @@ on:
         type: boolean
         default: true
   schedule:
-    # Runs daily at 2am UTC
-    - cron: '0 2 * * *'
+    # Twice daily at 06:17 and 18:17 UTC. Off the hour because GitHub can
+    # delay or drop scheduled runs at busy times such as :00; two runs mean
+    # one being skipped doesn't matter.
+    - cron: '17 6,18 * * *'
 
 jobs:
   run_script:
