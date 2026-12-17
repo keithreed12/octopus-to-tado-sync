@@ -282,6 +282,182 @@ def print_plan(plan):
 
 
 # ---------------------------------------------------------------------------
+# Tariffs
+# ---------------------------------------------------------------------------
+
+
+def _api_date(value):
+    """'2026-10-01T00:00:00+01:00' -> UK date, None stays None."""
+    if not value:
+        return None
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UK).date()
+
+
+def octopus_get_all(url, api_key, params=None):
+    results = []
+    while url:
+        resp = requests.get(url, params=params, auth=HTTPBasicAuth(api_key, ""), timeout=HTTP_TIMEOUT)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Octopus request failed ({resp.status_code}): {resp.text}")
+        payload = resp.json()
+        results.extend(payload.get("results", []))
+        url, params = payload.get("next"), None
+    return results
+
+
+def product_code_from_tariff(tariff_code):
+    """G-1R-VAR-22-11-01-C -> VAR-22-11-01"""
+    parts = tariff_code.split("-")[2:]
+    if parts and len(parts[-1]) == 1 and parts[-1].isalpha():
+        parts = parts[:-1]
+    return "-".join(parts)
+
+
+def get_octopus_tariff_periods(api_key, account_number, mprn):
+    """[(start, end_or_None, pence_per_kwh_inc_vat)] for this gas meter, oldest first."""
+    resp = requests.get(
+        f"{OCTOPUS_API_BASE_URL}/accounts/{account_number}/",
+        auth=HTTPBasicAuth(api_key, ""), timeout=HTTP_TIMEOUT,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Octopus account request failed ({resp.status_code}): {resp.text}")
+    agreements = [
+        a
+        for prop in resp.json().get("properties", [])
+        for point in prop.get("gas_meter_points", [])
+        if point.get("mprn") == mprn
+        for a in point.get("agreements", [])
+    ]
+    if not agreements:
+        raise RuntimeError(f"No gas tariff agreements for MPRN {mprn} on account {account_number}")
+
+    periods = []
+    for a in agreements:
+        a_start, a_end = _api_date(a.get("valid_from")), _api_date(a.get("valid_to"))
+        code = a["tariff_code"]
+        rates = octopus_get_all(
+            f"{OCTOPUS_API_BASE_URL}/products/{product_code_from_tariff(code)}"
+            f"/gas-tariffs/{code}/standard-unit-rates/",
+            api_key,
+            {"period_from": f"{a['valid_from']}"} if a.get("valid_from") else None,
+        )
+        for rate in rates:
+            r_start, r_end = _api_date(rate.get("valid_from")), _api_date(rate.get("valid_to"))
+            start = max(x for x in (r_start, a_start) if x)
+            ends = [x for x in (r_end, a_end) if x]
+            end = min(ends) - timedelta(days=1) if ends else None  # valid_to is exclusive
+            if end is None or end >= start:
+                periods.append((start, end, round(rate["value_inc_vat"], 3)))
+    periods.sort()
+    # Merge back-to-back periods with the same price
+    merged = []
+    for start, end, price in periods:
+        prev = merged[-1] if merged else None
+        if prev and prev[2] == price and prev[1] is not None and prev[1] >= start - timedelta(days=1):
+            merged[-1] = (prev[0], None if end is None else max(prev[1], end), price)
+        else:
+            merged.append((start, end, price))
+    return merged
+
+
+def parse_tado_tariffs(payload):
+    items = payload.get("tariffs", payload) if isinstance(payload, dict) else payload
+    out = []
+    for t in items or []:
+        start = t.get("startDate") or t.get("start_date")
+        if not start:
+            continue
+        end = t.get("endDate") or t.get("end_date")
+        cents = t.get("tariffInCents")
+        if cents is None and t.get("tariff") is not None:
+            cents = float(t["tariff"]) * 100
+        out.append({
+            "id": t.get("id"),
+            "start": date.fromisoformat(start[:10]),
+            "end": date.fromisoformat(end[:10]) if end else None,
+            "pence": None if cents is None else round(float(cents), 3),
+            "unit": t.get("unit"),
+        })
+    return sorted(out, key=lambda x: x["start"])
+
+
+def plan_tariffs(octopus_periods, tado_tariffs, since, unit="kWh"):
+    """
+    Make Tado's tariffs from `since` onwards match Octopus. Returns
+    (delete_ids, posts) where posts are (start, end_or_None, pence, unit).
+    Tado tariffs that start before `since` but run past it are cut short.
+    """
+    want = []
+    for start, end, pence in octopus_periods:
+        if end is not None and end < since:
+            continue
+        want.append((max(start, since), end, pence, unit))
+
+    have = [t for t in tado_tariffs if t["end"] is None or t["end"] >= since]
+    have_from_since = [(max(t["start"], since), t["end"], t["pence"], t["unit"]) for t in have]
+
+    def same(a, b):
+        return (a[0], a[1], a[3]) == (b[0], b[1], b[3]) and a[2] is not None and abs(a[2] - b[2]) < 0.001
+
+    if len(want) == len(have_from_since) and all(same(h, w) for h, w in zip(have_from_since, want)) \
+            and all(t["start"] >= since for t in have):
+        return [], []
+
+    deletes, posts = [], []
+    for t in have:
+        deletes.append(t["id"])
+        if t["start"] < since:  # keep the part before `since`
+            posts.append((t["start"], since - timedelta(days=1), t["pence"], t["unit"]))
+    posts.extend(want)
+    return deletes, posts
+
+
+def tariffs_url(home_id):
+    return f"https://energy-insights.tado.com/api/homes/{home_id}/tariffs"
+
+
+def sync_tariffs(args, token, today):
+    if not args.octopus_account:
+        raise RuntimeError("--update-tariff needs --octopus-account (or OCTOPUS_ACCOUNT_NUMBER)")
+    octo = get_octopus_tariff_periods(args.octopus_api_key, args.octopus_account, args.mprn)
+    resp = requests.get(tariffs_url(args.tado_home_id), headers=tado_headers(token), timeout=HTTP_TIMEOUT)
+    resp.raise_for_status()
+    tado = parse_tado_tariffs(resp.json())
+
+    print("Octopus gas unit rates (inc VAT):")
+    for start, end, pence in octo:
+        print(f"  {start} -> {end or 'now'}  {pence}p/kWh")
+    print("Tado tariffs:")
+    for t in tado:
+        print(f"  {t['start']} -> {t['end'] or 'now'}  {t['pence']}p/{t['unit']}")
+
+    # Daily runs only touch the current Octopus rate; --tariff-since rebuilds history.
+    current = [p for p in octo if p[0] <= today]
+    since = args.tariff_since or (current[-1][0] if current else today)
+    deletes, posts = plan_tariffs(octo, tado, since, unit="kWh" if args.tado_unit == "kwh" else "m3")
+    if not posts:
+        print(f"Tariffs from {since} already match Octopus")
+        return
+    for start, end, pence, unit in posts:
+        print(f"  TARIFF   {start} -> {end or 'now'}  {pence}p/{unit}")
+    print(f"Tariff summary: {len(deletes)} to remove, {len(posts)} to add")
+    if args.dry_run:
+        return
+    for tid in deletes:
+        r = requests.delete(f"{tariffs_url(args.tado_home_id)}/{tid}", headers=tado_headers(token), timeout=HTTP_TIMEOUT)
+        if not r.ok:
+            raise RuntimeError(f"Tado tariff delete {tid} failed ({r.status_code}): {r.text}")
+    for start, end, pence, unit in sorted(posts):
+        body = {"tariffInCents": pence, "unit": unit, "startDate": start.isoformat()}
+        if end:
+            body["endDate"] = end.isoformat()
+        r = requests.post(tariffs_url(args.tado_home_id), data=json.dumps(body), headers=tado_headers(token), timeout=HTTP_TIMEOUT)
+        if not r.ok:
+            raise RuntimeError(f"Tado rejected tariff {body} ({r.status_code}): {r.text}")
+    print(f"Wrote {len(posts)} tariff periods to Tado")
+
+
+# ---------------------------------------------------------------------------
 # Tado
 # ---------------------------------------------------------------------------
 
@@ -401,6 +577,9 @@ def parse_args(argv=None):
     p.add_argument("--kwh-per-m3", type=float, default=11.125, help="kWh per m3 for converting a kWh download (default 11.125)")
     p.add_argument("--tado-unit", choices=["m3", "kwh"], default=os.getenv("TADO_UNIT", "m3"),
                    help="Unit Tado stores readings in (default m3). kwh converts using --kwh-per-m3")
+    p.add_argument("--update-tariff", action="store_true", help="Also copy Octopus gas unit rates (inc VAT) into Tado")
+    p.add_argument("--octopus-account", default=os.getenv("OCTOPUS_ACCOUNT_NUMBER"), help="Octopus account number (A-XXXXXXXX), for --update-tariff")
+    p.add_argument("--tariff-since", type=date.fromisoformat, help="Rebuild Tado tariffs from this date (default: just the current rate)")
     p.add_argument("--dry-run", action="store_true", help="Show the plan without writing to Tado")
     args = p.parse_args(argv)
     if (args.meter_reading is None) != (args.meter_date is None):
@@ -414,6 +593,9 @@ def main(argv=None):
     window_start = args.since or (today - timedelta(days=args.days))
 
     token = get_tado_access_token(args.tado_email, args.tado_password)
+    if args.update_tariff:
+        sync_tariffs(args, token, today)
+
     readings = get_tado_readings(token, args.tado_home_id)
     print(f"Tado has {len(readings)} readings")
 
