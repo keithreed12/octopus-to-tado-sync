@@ -395,10 +395,12 @@ def parse_args(argv=None):
     p.add_argument("--since", type=date.fromisoformat, help="Reconcile from this date (YYYY-MM-DD); overrides --days")
     p.add_argument("--settle-days", type=int, default=3, help="Wait this long for incomplete Octopus days (default 3)")
     p.add_argument("--fix-existing", action="store_true", help="Rewrite existing Tado readings that disagree with Octopus")
-    p.add_argument("--meter-reading", type=float, help="A real meter reading to rebuild history from (implies --fix-existing)")
+    p.add_argument("--meter-reading", type=float, help="A real meter reading in m3, as shown on the meter, to rebuild history from (implies --fix-existing)")
     p.add_argument("--meter-date", type=date.fromisoformat, help="Date of --meter-reading (meter total at 00:00 that day)")
     p.add_argument("--octopus-csv", help="Use an Octopus website download instead of the API")
     p.add_argument("--kwh-per-m3", type=float, default=11.125, help="kWh per m3 for converting a kWh download (default 11.125)")
+    p.add_argument("--tado-unit", choices=["m3", "kwh"], default=os.getenv("TADO_UNIT", "m3"),
+                   help="Unit Tado stores readings in (default m3). kwh converts using --kwh-per-m3")
     p.add_argument("--dry-run", action="store_true", help="Show the plan without writing to Tado")
     args = p.parse_args(argv)
     if (args.meter_reading is None) != (args.meter_date is None):
@@ -432,10 +434,13 @@ def main(argv=None):
         )
         describe_intervals(intervals, "Octopus API")
     daily = daily_consumption(intervals)
+    # Work in Tado's unit from here on. Octopus and the meter count m3.
+    factor = args.kwh_per_m3 if args.tado_unit == "kwh" else 1.0
+    daily = {d: (c * factor, n) for d, (c, n) in daily.items()}
     print(f"Octopus returned {len(intervals)} half-hours over {len(daily)} days")
 
     if from_meter:
-        start_value = project_back(args.meter_date, args.meter_reading, daily, window_start)
+        start_value = project_back(args.meter_date, args.meter_reading * factor, daily, window_start)
         anchor = (window_start, start_value)
         print(f"Meter reading {args.meter_reading} on {args.meter_date} -> {round(start_value)} on {window_start}")
 
@@ -444,6 +449,8 @@ def main(argv=None):
         settle_days=args.settle_days,
         fix_existing=args.fix_existing or from_meter,
         include_anchor_date=from_meter,
+        # Ignore differences under ~1 m3 so CSV vs API rounding doesn't churn.
+        tolerance=max(1, round(factor)),
     )
     print_plan(plan)
 
