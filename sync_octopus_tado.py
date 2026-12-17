@@ -325,7 +325,7 @@ def product_code_from_tariff(tariff_code):
     return "-".join(parts)
 
 
-def get_octopus_tariff_periods(api_key, account_number, mprn):
+def get_octopus_tariff_periods(api_key, account_number, mprn, payment_method="DIRECT_DEBIT"):
     """[(start, end_or_None, pence_per_kwh_inc_vat)] for this gas meter, oldest first."""
     resp = requests.get(
         f"{OCTOPUS_API_BASE_URL}/accounts/{account_number}/",
@@ -354,6 +354,9 @@ def get_octopus_tariff_periods(api_key, account_number, mprn):
             {"period_from": f"{a['valid_from']}"} if a.get("valid_from") else None,
         )
         for rate in rates:
+            # Since 2023 Octopus lists a Direct Debit and a non-Direct Debit price
+            if rate.get("payment_method") not in (None, payment_method):
+                continue
             r_start, r_end = _api_date(rate.get("valid_from")), _api_date(rate.get("valid_to"))
             start = max(x for x in (r_start, a_start) if x)
             ends = [x for x in (r_end, a_end) if x]
@@ -431,12 +434,14 @@ def tariffs_url(home_id):
 def sync_tariffs(args, token, today):
     if not args.octopus_account:
         raise RuntimeError("--update-tariff needs --octopus-account (or OCTOPUS_ACCOUNT_NUMBER)")
-    octo = get_octopus_tariff_periods(args.octopus_api_key, args.octopus_account, args.mprn)
+    octo = get_octopus_tariff_periods(
+        args.octopus_api_key, args.octopus_account, args.mprn, args.payment_method
+    )
     resp = requests.get(tariffs_url(args.tado_home_id), headers=tado_headers(token), timeout=HTTP_TIMEOUT)
     resp.raise_for_status()
     tado = parse_tado_tariffs(resp.json())
 
-    print("Octopus gas unit rates (inc VAT):")
+    print(f"Octopus gas unit rates (inc VAT, {args.payment_method}):")
     for start, end, pence in octo:
         print(f"  {start} -> {end or 'now'}  {pence}p/kWh")
     print("Tado tariffs:")
@@ -593,6 +598,9 @@ def parse_args(argv=None):
                    help="Unit Tado stores readings in (default m3). kwh converts using --kwh-per-m3")
     p.add_argument("--update-tariff", action="store_true", help="Also copy Octopus gas unit rates (inc VAT) into Tado")
     p.add_argument("--octopus-account", default=os.getenv("OCTOPUS_ACCOUNT_NUMBER"), help="Octopus account number (A-XXXXXXXX), for --update-tariff")
+    p.add_argument("--payment-method", choices=["DIRECT_DEBIT", "NON_DIRECT_DEBIT"],
+                   default=os.getenv("OCTOPUS_PAYMENT_METHOD", "DIRECT_DEBIT"),
+                   help="Which Octopus price to use (default DIRECT_DEBIT)")
     p.add_argument("--tariff-since", type=date.fromisoformat, help="Rebuild Tado tariffs from this date (default: just the current rate)")
     p.add_argument("--dry-run", action="store_true", help="Show the plan without writing to Tado")
     args = p.parse_args(argv)
