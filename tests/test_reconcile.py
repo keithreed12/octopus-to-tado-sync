@@ -158,3 +158,11 @@ def test_read_octopus_csv_converts_kwh(tmp_path):
     )
     iv = read_octopus_csv(str(f), 11.125)
     assert iv == [{"interval_start": "2026-12-01T00:00:00+00:00", "consumption": 1.0}]
+
+
+def test_fix_mode_removes_lower_readings_beyond_the_data():
+    # Rebuild in a bigger unit; a reading after the last complete day is now too low
+    tado = [r(D, 1000, "a"), r(D + timedelta(5), 1100, "late")]
+    plan = plan_sync(tado, days(D, 2, per_half_hour=10), (D, 20000), D + timedelta(5),
+                     fix_existing=True, include_anchor_date=True)
+    assert plan.delete == [(D + timedelta(5), 1100, "late")]

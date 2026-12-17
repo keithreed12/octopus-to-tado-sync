@@ -151,6 +151,7 @@ class SyncPlan:
     replace: list = field(default_factory=list)  # [(date, new, old, id)]
     mismatches: list = field(default_factory=list)  # [(date, expected, existing)]
     clamped: list = field(default_factory=list)  # [(date, wanted, clamped_to)]
+    delete: list = field(default_factory=list)  # [(date, old, id)] stale readings past the plan
     partial_days: list = field(default_factory=list)  # [(date, got, expected)]
     waiting_from: date = None  # first day still waiting on Octopus data
 
@@ -244,6 +245,15 @@ def plan_sync(
             rewriting = False
         d += timedelta(days=1)
 
+    # In fix mode, a reading beyond the last day we could compute that is lower
+    # than what we're writing would make Tado reject the writes (it needs
+    # readings to rise over time). Remove it; a later run re-adds that day.
+    if fix_existing and (plan.add or plan.replace):
+        top = max([v for _, v in plan.add] + [n for _, n, _, _ in plan.replace])
+        for rd, r in sorted(by_date.items()):
+            if rd >= d and r["reading"] < top:
+                plan.delete.append((rd, r["reading"], r["id"]))
+
     return plan
 
 
@@ -264,6 +274,8 @@ def print_plan(plan):
         print(f"  REPLACE  {d}  {old} -> {new}  ({new - old:+d})")
     for d, exp, ex in plan.mismatches:
         print(f"  MISMATCH {d}  Tado has {ex}, Octopus implies lower {exp} ({exp - ex:+d}); kept")
+    for d, old, _ in plan.delete:
+        print(f"  DELETE   {d}  {old}  (later than the data available; re-added on a later run)")
     for d, want, got in plan.clamped:
         print(f"  CLAMPED  {d}  wanted {want}, capped at {got} to stay below next reading")
     for d, got, need in plan.partial_days:
@@ -277,7 +289,7 @@ def print_plan(plan):
         )
     print(
         f"Summary: {len(plan.add)} to add, {len(plan.replace)} to replace, "
-        f"{len(plan.mismatches)} mismatches kept"
+        f"{len(plan.delete)} to delete, {len(plan.mismatches)} mismatches kept"
     )
 
 
@@ -319,7 +331,9 @@ def delete_tado_reading(token, home_id, reading_id):
 
 def apply_plan(plan, token, home_id):
     # Delete first so re-posted values never sit next to stale neighbours.
-    for d, _, _, reading_id in sorted(plan.replace, reverse=True):
+    stale = [(d, rid) for d, _, rid in plan.delete]
+    stale += [(d, rid) for d, _, _, rid in plan.replace]
+    for _, reading_id in sorted(stale, reverse=True):
         delete_tado_reading(token, home_id, reading_id)
     writes = sorted(plan.add + [(d, new) for d, new, _, _ in plan.replace])
     for d, value in writes:
@@ -456,7 +470,7 @@ def main(argv=None):
 
     if args.dry_run:
         print("Dry run: nothing written")
-    elif plan.add or plan.replace:
+    elif plan.add or plan.replace or plan.delete:
         apply_plan(plan, token, args.tado_home_id)
 
 
