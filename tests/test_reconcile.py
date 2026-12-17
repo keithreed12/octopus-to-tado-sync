@@ -192,3 +192,9 @@ def test_tariff_no_change_when_matching():
     tado = [{"id": "a", "start": date(2025, 1, 1), "end": date(2026, 9, 30), "pence": 6.42, "unit": "kWh"},
             {"id": "b", "start": date(2026, 10, 1), "end": None, "pence": 8.146, "unit": "kWh"}]
     assert plan_tariffs(octo, tado, date(2026, 10, 1)) == ([], [])
+def test_fix_mode_removes_lower_readings_beyond_the_data():
+    # Rebuild in a bigger unit; a reading after the last complete day is now too low
+    tado = [r(D, 1000, "a"), r(D + timedelta(5), 1100, "late")]
+    plan = plan_sync(tado, days(D, 2, per_half_hour=10), (D, 20000), D + timedelta(5),
+                     fix_existing=True, include_anchor_date=True)
+    assert plan.delete == [(D + timedelta(5), 1100, "late")]
