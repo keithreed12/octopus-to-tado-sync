@@ -56,6 +56,7 @@ jobs:
           FIX_EXISTING: ${{ inputs.fix_existing }}
           METER_READING: ${{ inputs.meter_reading }}
           METER_DATE: ${{ inputs.meter_date }}
+          OCTOPUS_ACCOUNT_NUMBER: ${{ secrets.OCTOPUS_ACCOUNT_NUMBER }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           extra=()
@@ -63,6 +64,7 @@ jobs:
           [ "$FIX_EXISTING" = "true" ] && extra+=(--fix-existing)
           [ -n "$METER_READING" ] && extra+=(--meter-reading "$METER_READING" --meter-date "$METER_DATE")
           [ "$DRY_RUN" = "true" ] && extra+=(--dry-run)
+          [ -n "$OCTOPUS_ACCOUNT_NUMBER" ] && extra+=(--update-tariff)
           python sync_octopus_tado.py \
             --tado-email "${{ secrets.TADO_EMAIL }}" \
             --tado-password "${{ secrets.TADO_PASSWORD }}" \

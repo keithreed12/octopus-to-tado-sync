@@ -160,6 +160,38 @@ def test_read_octopus_csv_converts_kwh(tmp_path):
     assert iv == [{"interval_start": "2026-12-01T00:00:00+00:00", "consumption": 1.0}]
 
 
+# --- tariffs ---------------------------------------------------------------
+
+def test_product_code_from_tariff():
+    from sync_octopus_tado import product_code_from_tariff
+    assert product_code_from_tariff("G-1R-VAR-22-11-01-C") == "VAR-22-11-01"
+
+
+def test_tariff_rebuild_replaces_tado_history():
+    from sync_octopus_tado import plan_tariffs
+    octo = [(date(2025, 1, 1), date(2025, 3, 31), 6.5), (date(2025, 4, 1), None, 7.0)]
+    tado = [{"id": "t1", "start": date(2025, 1, 1), "end": date(2026, 12, 15), "pence": 6.42, "unit": "kWh"},
+            {"id": "t2", "start": date(2026, 12, 16), "end": None, "pence": 7.76, "unit": "kWh"}]
+    deletes, posts = plan_tariffs(octo, tado, date(2025, 1, 1))
+    assert deletes == ["t1", "t2"]
+    assert posts == [(date(2025, 1, 1), date(2025, 3, 31), 6.5, "kWh"), (date(2025, 4, 1), None, 7.0, "kWh")]
+
+
+def test_tariff_daily_run_cuts_previous_tado_tariff_short():
+    from sync_octopus_tado import plan_tariffs
+    octo = [(date(2026, 10, 1), None, 8.146)]
+    tado = [{"id": "t1", "start": date(2025, 1, 1), "end": None, "pence": 6.42, "unit": "kWh"}]
+    deletes, posts = plan_tariffs(octo, tado, date(2026, 10, 1))
+    assert deletes == ["t1"]
+    assert posts == [(date(2025, 1, 1), date(2026, 9, 30), 6.42, "kWh"), (date(2026, 10, 1), None, 8.146, "kWh")]
+
+
+def test_tariff_no_change_when_matching():
+    from sync_octopus_tado import plan_tariffs
+    octo = [(date(2026, 10, 1), None, 8.146)]
+    tado = [{"id": "a", "start": date(2025, 1, 1), "end": date(2026, 9, 30), "pence": 6.42, "unit": "kWh"},
+            {"id": "b", "start": date(2026, 10, 1), "end": None, "pence": 8.146, "unit": "kWh"}]
+    assert plan_tariffs(octo, tado, date(2026, 10, 1)) == ([], [])
 def test_fix_mode_removes_lower_readings_beyond_the_data():
     # Rebuild in a bigger unit; a reading after the last complete day is now too low
     tado = [r(D, 1000, "a"), r(D + timedelta(5), 1100, "late")]
