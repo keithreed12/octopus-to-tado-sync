@@ -396,12 +396,21 @@ def parse_tado_tariffs(payload):
     return sorted(out, key=lambda x: x["start"])
 
 
-def plan_tariffs(octopus_periods, tado_tariffs, since, unit="kWh"):
+def plan_tariffs(octopus_periods, tado_tariffs, since, unit="kWh", today=None):
     """
+    Only prices that have started by `today` are used, and the current one is
+    left open-ended: Tado stops showing costs if its open tariff starts in the
+    future. When the next price starts, a later run cuts this one short.
+
     Make Tado's tariffs from `since` onwards match Octopus. Returns
     (delete_ids, posts) where posts are (start, end_or_None, pence, unit).
     Tado tariffs that start before `since` but run past it are cut short.
     """
+    if today is not None:
+        octopus_periods = [p for p in octopus_periods if p[0] <= today]
+        if octopus_periods:
+            start, _, pence = octopus_periods[-1]
+            octopus_periods = octopus_periods[:-1] + [(start, None, pence)]
     want = []
     for start, end, pence in octopus_periods:
         if end is not None and end < since:
@@ -451,7 +460,9 @@ def sync_tariffs(args, token, today):
     # Daily runs only touch the current Octopus rate; --tariff-since rebuilds history.
     current = [p for p in octo if p[0] <= today]
     since = args.tariff_since or (current[-1][0] if current else today)
-    deletes, posts = plan_tariffs(octo, tado, since, unit="kWh" if args.tado_unit == "kwh" else "m3")
+    deletes, posts = plan_tariffs(
+        octo, tado, since, unit="kWh" if args.tado_unit == "kwh" else "m3", today=today
+    )
     if not posts:
         print(f"Tariffs from {since} already match Octopus")
         return
